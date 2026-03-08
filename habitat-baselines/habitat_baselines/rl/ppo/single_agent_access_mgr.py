@@ -208,48 +208,87 @@ class SingleAgentAccessMgr(AgentAccessMgr):
                 weights_only=False,
             )
 
-        # adapt to multi-agent setup
-        if self._config.habitat_baselines.rl.ddppo.pretrained and (self.agent_name == "agent_0" or self.agent_name == "main_agent") : 
-            if "state_dict" in pretrained_state:
-                model_state_dict = actor_critic.state_dict()
-                filtered_pretrained_state_dict = {}
-                for k, v in pretrained_state["state_dict"].items():
-                    if k.startswith("actor_critic."):
-                        model_key = k[len("actor_critic."):]
-                    else:
-                        model_key = k
-                    if model_key in model_state_dict:
-                        filtered_pretrained_state_dict[model_key] = v
-                model_state_dict.update(filtered_pretrained_state_dict)
-                actor_critic.load_state_dict(model_state_dict, strict=False)        
-            elif 0 in pretrained_state and "state_dict" in pretrained_state[0]:
-                model_state_dict = actor_critic.state_dict()
-                filtered_pretrained_state_dict = {}
-                for k, v in pretrained_state[0]["state_dict"].items():
-                    if k.startswith("actor_critic."):
-                        model_key = k[len("actor_critic."):]
-                    else:
-                        model_key = k
-                    if model_key in model_state_dict:
-                        filtered_pretrained_state_dict[model_key] = v
-                model_state_dict.update(filtered_pretrained_state_dict)
-                actor_critic.load_state_dict(model_state_dict, strict=False)            
-            else:
-                actor_critic.load_state_dict(
-                        { 
-                            k[len("actor_critic.") :]: v
-                            for k, v in pretrained_state["state_dict"].items()
-                        }
-                    )
-        elif self._config.habitat_baselines.rl.ddppo.pretrained_encoder:
-            prefix = "actor_critic.net.visual_encoder."
-            actor_critic.net.visual_encoder.load_state_dict(
-                {
-                    k[len(prefix) :]: v
-                    for k, v in pretrained_state["state_dict"].items()
-                    if k.startswith(prefix)
-                }
+        def _extract_ckpt_state_dict(state) -> Dict[str, torch.Tensor]:
+            if isinstance(state, dict) and "state_dict" in state:
+                return state["state_dict"]
+            if (
+                isinstance(state, dict)
+                and 0 in state
+                and isinstance(state[0], dict)
+                and "state_dict" in state[0]
+            ):
+                return state[0]["state_dict"]
+            raise ValueError(
+                "Unsupported checkpoint format: expected `state_dict` at top level or under key 0."
             )
+
+        def _strip_actor_critic_prefix(key: str) -> str:
+            if key.startswith("actor_critic."):
+                return key[len("actor_critic.") :]
+            return key
+
+        def _has_same_shape(target: torch.Tensor, source: torch.Tensor) -> bool:
+            return tuple(target.shape) == tuple(source.shape)
+
+        # adapt to multi-agent setup
+        is_main_agent = self.agent_name == "agent_0" or self.agent_name == "main_agent"
+        if self._config.habitat_baselines.rl.ddppo.pretrained and is_main_agent:
+            ckpt_state_dict = _extract_ckpt_state_dict(pretrained_state)
+            model_state_dict = actor_critic.state_dict()
+            filtered_pretrained_state_dict = {}
+            skipped_shape = 0
+            for k, v in ckpt_state_dict.items():
+                model_key = _strip_actor_critic_prefix(k)
+                if model_key in model_state_dict:
+                    if _has_same_shape(model_state_dict[model_key], v):
+                        filtered_pretrained_state_dict[model_key] = v
+                    else:
+                        skipped_shape += 1
+            model_state_dict.update(filtered_pretrained_state_dict)
+            actor_critic.load_state_dict(model_state_dict, strict=False)
+            if skipped_shape > 0:
+                logger.warning(
+                    f"Skipped {skipped_shape} pretrained parameters due to shape mismatch for agent {self.agent_name}."
+                )
+        elif self._config.habitat_baselines.rl.ddppo.pretrained_encoder:
+            if (
+                is_main_agent
+                and hasattr(actor_critic, "visual_encoder")
+                and actor_critic.visual_encoder is not None
+            ):
+                ckpt_state_dict = _extract_ckpt_state_dict(pretrained_state)
+                visual_encoder = actor_critic.visual_encoder
+                visual_encoder_state = visual_encoder.state_dict()
+                prefixes = (
+                    "actor_critic.net.visual_encoder.",
+                    "net.visual_encoder.",
+                    "visual_encoder.",
+                )
+                filtered_visual_state = {}
+                skipped_shape = 0
+                for k, v in ckpt_state_dict.items():
+                    model_key = None
+                    for prefix in prefixes:
+                        if k.startswith(prefix):
+                            model_key = k[len(prefix) :]
+                            break
+                    if model_key is None:
+                        continue
+                    if model_key in visual_encoder_state:
+                        if _has_same_shape(visual_encoder_state[model_key], v):
+                            filtered_visual_state[model_key] = v
+                        else:
+                            skipped_shape += 1
+                if len(filtered_visual_state) == 0:
+                    logger.warning(
+                        f"No compatible pretrained visual encoder parameters were found for agent {self.agent_name}."
+                    )
+                else:
+                    visual_encoder.load_state_dict(filtered_visual_state, strict=False)
+                if skipped_shape > 0:
+                    logger.warning(
+                        f"Skipped {skipped_shape} visual encoder parameters due to shape mismatch for agent {self.agent_name}."
+                    )
         if self._is_static_encoder and actor_critic.visual_encoder is not None:
             for param in actor_critic.visual_encoder.parameters():
                 param.requires_grad_(False)

@@ -29,6 +29,9 @@ from habitat.tasks.nav.nav import (
 from habitat.tasks.nav.object_nav_task import ObjectGoalSensor
 from habitat_baselines.common.baseline_registry import baseline_registry
 from habitat_baselines.rl.ddppo.policy import resnet
+from habitat_baselines.rl.ddppo.policy.depth_entity_tokenizer import (
+    DepthEntityTokenizer,
+)
 from habitat_baselines.rl.ddppo.policy.running_mean_and_var import (
     RunningMeanAndVar,
 )
@@ -61,6 +64,7 @@ class PointNavResNetPolicy(NetPolicy):
         force_blind_policy: bool = False,
         policy_config: "DictConfig" = None,
         aux_loss_config: Optional["DictConfig"] = None,
+        depth_entity_tokenizer_config: Optional["DictConfig"] = None,
         fuse_keys: Optional[List[str]] = None,
         **kwargs,
     ):
@@ -105,6 +109,7 @@ class PointNavResNetPolicy(NetPolicy):
                 fuse_keys=fuse_keys,
                 force_blind_policy=force_blind_policy,
                 discrete_actions=discrete_actions,
+                depth_entity_tokenizer_config=depth_entity_tokenizer_config,
             ),
             action_space=action_space,
             policy_config=policy_config,
@@ -157,6 +162,7 @@ class PointNavResNetPolicy(NetPolicy):
             force_blind_policy=config.habitat_baselines.force_blind_policy,
             policy_config=config.habitat_baselines.rl.policy[agent_name],
             aux_loss_config=config.habitat_baselines.rl.auxiliary_losses,
+            depth_entity_tokenizer_config=config.habitat_baselines.rl.ddppo.depth_entity_tokenizer,
             fuse_keys=None,
         )
 
@@ -411,10 +417,12 @@ class PointNavResNetNet(Net):
         fuse_keys: Optional[List[str]],
         force_blind_policy: bool = False,
         discrete_actions: bool = True,
+        depth_entity_tokenizer_config: Optional["DictConfig"] = None,
     ):
         super().__init__()
         self.prev_action_embedding: nn.Module
         self.discrete_actions = discrete_actions
+        self._rnn_type = rnn_type.lower()
         self._n_prev_action = 32
         if discrete_actions:
             self.prev_action_embedding = nn.Embedding(
@@ -454,6 +462,7 @@ class PointNavResNetNet(Net):
                 for k in self._fuse_keys_1d
             )
 
+        self._goal_embed_dim = 0
         if (
             IntegratedPointGoalGPSAndCompassSensor.cls_uuid
             in observation_space.spaces
@@ -465,6 +474,7 @@ class PointNavResNetNet(Net):
                 + 1
             )
             self.tgt_embeding = nn.Linear(n_input_goal, 32)
+            self._goal_embed_dim = 32
             rnn_input_size += 32
 
         if ObjectGoalSensor.cls_uuid in observation_space.spaces:
@@ -491,6 +501,8 @@ class PointNavResNetNet(Net):
                 PointGoalSensor.cls_uuid
             ].shape[0]
             self.pointgoal_embedding = nn.Linear(input_pointgoal_dim, 32)
+            if self._goal_embed_dim == 0:
+                self._goal_embed_dim = 32
             rnn_input_size += 32
 
         if HeadingSensor.cls_uuid in observation_space.spaces:
@@ -592,6 +604,47 @@ class PointNavResNetNet(Net):
                     nn.ReLU(True),
                 )
 
+        def _cfg_get(name: str, default):
+            if depth_entity_tokenizer_config is None:
+                return default
+            if isinstance(depth_entity_tokenizer_config, dict):
+                return depth_entity_tokenizer_config.get(name, default)
+            return getattr(depth_entity_tokenizer_config, name, default)
+
+        self.depth_entity_tokenizer_enabled = bool(_cfg_get("enabled", False))
+        self._depth_entity_append_context = bool(
+            _cfg_get("append_entity_context", True)
+        )
+        self.depth_entity_tokenizer: Optional[DepthEntityTokenizer] = None
+        if self.depth_entity_tokenizer_enabled:
+            if self.is_blind:
+                raise ValueError(
+                    "DepthEntityTokenizer requires visual input, but policy is blind."
+                )
+            if (
+                not hasattr(self.visual_encoder, "output_shape")
+                or len(self.visual_encoder.output_shape) != 3
+            ):
+                raise ValueError(
+                    "DepthEntityTokenizer requires a spatial ResNet feature map."
+                )
+
+            tokenizer_context_dim = int(_cfg_get("context_dim", 128))
+            self.depth_entity_tokenizer = DepthEntityTokenizer(
+                feature_dim=int(self.visual_encoder.output_shape[0]),
+                goal_dim=max(self._goal_embed_dim, 32),
+                memory_dim=self._hidden_size,
+                token_dim=int(_cfg_get("token_dim", 128)),
+                num_human_slots=int(_cfg_get("num_human_slots", 6)),
+                num_heads=int(_cfg_get("num_heads", 4)),
+                num_layers=int(_cfg_get("num_layers", 2)),
+                dropout=float(_cfg_get("dropout", 0.1)),
+                use_prev_memory=bool(_cfg_get("use_prev_memory", True)),
+                context_dim=tokenizer_context_dim,
+            )
+            if self._depth_entity_append_context:
+                rnn_input_size += tokenizer_context_dim
+
         self.state_encoder = build_rnn_state_encoder(
             (0 if self.is_blind else self._hidden_size) + rnn_input_size,
             self._hidden_size,
@@ -621,6 +674,51 @@ class PointNavResNetNet(Net):
     def perception_embedding_size(self):
         return self._hidden_size
 
+    def _extract_prev_memory(
+        self,
+        rnn_hidden_states: Optional[torch.Tensor],
+        expected_batch_size: Optional[int] = None,
+    ) -> Optional[torch.Tensor]:
+        if rnn_hidden_states is None or rnn_hidden_states.numel() == 0:
+            return None
+
+        if rnn_hidden_states.dim() != 3:
+            return None
+
+        num_layers = self.num_recurrent_layers
+        # Support both [B, L, H] and [L, B, H] layouts across rollout/eval paths.
+        if rnn_hidden_states.size(1) == num_layers:
+            hidden = rnn_hidden_states
+        elif rnn_hidden_states.size(0) == num_layers:
+            hidden = rnn_hidden_states.permute(1, 0, 2)
+        else:
+            return None
+
+        if self._rnn_type == "lstm":
+            h_layers = num_layers // 2
+            if h_layers <= 0:
+                return None
+            prev_memory = hidden[:, h_layers - 1, :]
+        else:
+            prev_memory = hidden[:, num_layers - 1, :]
+
+        # During PPO update, observations are flattened to [T * N, ...] while
+        # recurrent states are still [N, ...]. Repeat across time to align batch.
+        if (
+            expected_batch_size is not None
+            and prev_memory.size(0) != expected_batch_size
+        ):
+            if prev_memory.size(0) == 1:
+                prev_memory = prev_memory.expand(expected_batch_size, -1)
+            elif expected_batch_size % prev_memory.size(0) == 0:
+                prev_memory = prev_memory.repeat(
+                    expected_batch_size // prev_memory.size(0), 1
+                )
+            else:
+                return None
+
+        return prev_memory
+
     def forward(
         self,
         observations: Dict[str, torch.Tensor],
@@ -631,6 +729,8 @@ class PointNavResNetNet(Net):
     ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
         x = []
         aux_loss_state = {}
+        goal_token_embedding = None
+        visual_map = None
         if not self.is_blind:
             # We CANNOT use observations.get() here because self.visual_encoder(observations)
             # is an expensive operation. Therefore, we need `# noqa: SIM401`
@@ -644,16 +744,17 @@ class PointNavResNetNet(Net):
             else:
                 visual_feats = self.visual_encoder(observations)
 
+            visual_map = visual_feats
             visual_feats = self.visual_fc(visual_feats)
             aux_loss_state["perception_embed"] = visual_feats
             x.append(visual_feats)
-
+        # 普通 1D 状态拼接
         if len(self._fuse_keys_1d) != 0:
             fuse_states = torch.cat(
                 [observations[k] for k in self._fuse_keys_1d], dim=-1
             )
             x.append(fuse_states.float())
-
+        # 坐标转换
         if IntegratedPointGoalGPSAndCompassSensor.cls_uuid in observations:
             goal_observations = observations[
                 IntegratedPointGoalGPSAndCompassSensor.cls_uuid
@@ -688,11 +789,15 @@ class PointNavResNetNet(Net):
                     -1,
                 )
 
-            x.append(self.tgt_embeding(goal_observations))
+            goal_token_embedding = self.tgt_embeding(goal_observations)
+            x.append(goal_token_embedding)
 
         if PointGoalSensor.cls_uuid in observations:
             goal_observations = observations[PointGoalSensor.cls_uuid]
-            x.append(self.pointgoal_embedding(goal_observations))
+            pointgoal_embed = self.pointgoal_embedding(goal_observations)
+            x.append(pointgoal_embed)
+            if goal_token_embedding is None:
+                goal_token_embedding = pointgoal_embed
 
         if ProximitySensor.cls_uuid in observations:
             sensor_observations = observations[ProximitySensor.cls_uuid]
@@ -743,6 +848,35 @@ class PointNavResNetNet(Net):
                 goal_visual_fc = getattr(self, f"{uuid}_fc")
                 x.append(goal_visual_fc(goal_visual_output))
 
+        if self.depth_entity_tokenizer_enabled and self.depth_entity_tokenizer is not None:
+            if visual_map is None or visual_map.dim() != 4:
+                raise RuntimeError(
+                    "DepthEntityTokenizer requires 4D feature maps; "
+                    "disable static precomputed visual features when tokenizer is enabled."
+                )
+            token_out = self.depth_entity_tokenizer(
+                visual_map,
+                goal_embedding=goal_token_embedding,
+                prev_memory=self._extract_prev_memory(
+                    rnn_hidden_states,
+                    expected_batch_size=visual_map.size(0),
+                ),
+            )
+            aux_loss_state["human_slot_tokens"] = token_out["human_tokens"]
+            aux_loss_state["human_slot_exists_logits"] = token_out[
+                "human_exists_logits"
+            ]
+            aux_loss_state["human_slot_exists_probs"] = token_out[
+                "human_exists_probs"
+            ]
+            aux_loss_state["human_slot_position"] = token_out[
+                "human_slot_position"
+            ]
+            aux_loss_state["robot_token"] = token_out["robot_token"]
+            aux_loss_state["obstacle_token"] = token_out["obstacle_token"]
+            if self._depth_entity_append_context:
+                x.append(token_out["entity_context"])
+
         if self.discrete_actions:
             prev_actions = prev_actions.squeeze(-1)
             start_token = torch.zeros_like(prev_actions)
@@ -764,3 +898,4 @@ class PointNavResNetNet(Net):
         aux_loss_state["rnn_output"] = out
 
         return out, rnn_hidden_states, aux_loss_state
+        #out 会被上层 NetPolicy 用来算动作分布和 value

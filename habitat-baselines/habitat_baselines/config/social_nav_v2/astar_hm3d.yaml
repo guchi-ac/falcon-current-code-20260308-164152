@@ -1,6 +1,9 @@
 # @package _global_
 
 defaults:
+# __agent_0__：主要机器人，使用A*策略和离散动作
+# __agent_1-6__：人类智能体，使用固定策略和oracle导航动作
+
   - /benchmark/nav/socialnav_v2: astar_hm3d_task
   - /habitat_baselines: habitat_baselines_rl_config_base
   - /habitat/simulator/sim_sensors@habitat_baselines.eval.extra_sim_sensors.third_rgb_sensor: third_rgb_sensor 
@@ -29,16 +32,16 @@ habitat:
       shuffle: False # keep the same order
   gym:
     obs_keys: 
-      - agent_0_articulated_agent_jaw_depth
-      - agent_0_pointgoal_with_gps_compass
-      - agent_0_localization_sensor
-      - agent_1_localization_sensor
+      - agent_0_articulated_agent_jaw_depth # 机器人深度感知
+      - agent_0_pointgoal_with_gps_compass # 目标点GPS罗盘信息
+      - agent_0_localization_sensor # 机器人定位传感器
+      - agent_1_localization_sensor # 人类1定位
       - agent_2_localization_sensor
       - agent_3_localization_sensor
       - agent_4_localization_sensor
       - agent_5_localization_sensor
       - agent_6_localization_sensor
-      - agent_0_oracle_shortest_path_sensor
+      - agent_0_oracle_shortest_path_sensor # 最短路径传感器
 
   task:
     actions:
@@ -101,7 +104,7 @@ habitat_baselines:
   video_dir: "evaluation/astar/hm3d/video"
   test_episode_count: -1
   eval_ckpt_path_dir: "evaluation/astar/hm3d/checkpoints"
-  num_environments: 16
+  num_environments: 1
   checkpoint_folder: "evaluation/astar/hm3d/checkpoints"
   num_updates: -1
   total_num_steps: 1e8

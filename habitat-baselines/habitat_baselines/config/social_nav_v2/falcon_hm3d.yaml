@@ -96,7 +96,7 @@ habitat_baselines:
   video_dir: "evaluation/falcon/hm3d/video"
   test_episode_count: -1
   eval_ckpt_path_dir: "pretrained_model/falcon_noaux_25.pth"
-  num_environments: 8
+  num_environments: 4
   checkpoint_folder: "evaluation/falcon/hm3d/checkpoints"
   num_updates: -1
   total_num_steps: 1e8

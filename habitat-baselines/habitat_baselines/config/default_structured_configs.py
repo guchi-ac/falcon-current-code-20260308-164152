@@ -342,6 +342,19 @@ class CPCALossConfig(AuxLossConfig):
 
 
 @dataclass
+class DepthEntityTokenizerConfig(HabitatBaselinesBaseConfig):
+    enabled: bool = False
+    num_human_slots: int = 6
+    token_dim: int = 128
+    num_heads: int = 4
+    num_layers: int = 2
+    dropout: float = 0.1
+    use_prev_memory: bool = True
+    append_entity_context: bool = True
+    context_dim: int = 128
+
+
+@dataclass
 class DDPPOConfig(HabitatBaselinesBaseConfig):
     """Decentralized distributed proximal policy optimization config"""
 
@@ -362,6 +375,9 @@ class DDPPOConfig(HabitatBaselinesBaseConfig):
     reset_critic: bool = True
     # Forces distributed mode for testing
     force_distributed: bool = False
+    depth_entity_tokenizer: DepthEntityTokenizerConfig = (
+        DepthEntityTokenizerConfig()
+    )
 
 
 @dataclass

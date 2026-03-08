@@ -1,0 +1,30 @@
+# @package _global_
+
+defaults:
+  - falcon_hm3d_train
+  - /habitat_baselines/rl/auxiliary_losses@habitat_baselines.rl.auxiliary_losses.human_slot_matching: human_slot_matching
+  - _self_
+
+habitat_baselines:
+  rl:
+    ddppo:
+      depth_entity_tokenizer:
+        enabled: True
+        num_human_slots: 6
+        token_dim: 128
+        num_heads: 4
+        num_layers: 2
+        dropout: 0.1
+        use_prev_memory: True
+        append_entity_context: True
+        context_dim: 128
+    auxiliary_losses:
+      human_slot_matching:
+        max_human_num: 6
+        position_dim: 2
+        loss_scale: 0.1
+        pos_loss_weight: 1.0
+        exist_loss_weight: 0.5
+        no_object_weight: 0.2
+        hungarian_cost_pos: 1.0
+        hungarian_cost_exist: 0.25

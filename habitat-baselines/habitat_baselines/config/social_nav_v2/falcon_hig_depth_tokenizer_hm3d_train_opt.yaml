@@ -1,0 +1,23 @@
+# @package _global_
+
+defaults:
+  - falcon_hig_depth_tokenizer_hm3d_train
+  - _self_
+
+habitat_baselines:
+  # Current run is environment-collection bound, not learner bound.
+  # Increase sampling concurrency and enable double buffering.
+  num_environments: 10
+  log_interval: 20
+
+  rl:
+    ppo:
+      use_double_buffered_sampler: True
+      num_mini_batch: 2
+      num_steps: 128
+
+    ddppo:
+      # Keep model-shape compatible loading behavior:
+      # no full preload, but preload visual encoder for better sample efficiency.
+      pretrained: False
+      pretrained_encoder: True
